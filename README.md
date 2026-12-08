@@ -136,3 +136,9 @@ API 接收请求，Service 调用核心方法，核心流程通过 Repository �
 业务查询函数 `get_order`、`get_payment`、`get_refund` 现支持通过 `BUSINESS_DATA_SOURCE=json|postgres` 在本地 JSON 与只读 PostgreSQL 业务表之间切换，默认仍为 `json`；FastAPI（`main_api.py`）、LangGraph 工作流和 MCP Server（`main_mcp.py`）统一复用同一套配置与只读实现。
 
 PostgreSQL 查询位于 `src/agent_learning/business/postgres_store.py`，使用三条固定 SQL、参数绑定、租户过滤、只读会话、显式只读事务与数据库端语句超时；两种数据源统一规范金额字符串、`+08:00` 更新时间、可选 `payment_id` 与排序顺序，FastAPI 与 MCP 启动阶段均立即校验 `BUSINESS_DATA_SOURCE`。业务表 `sql/05_business_schema.sql`、演示数据 `sql/06_business_seed.sql` 与最小权限授权 `sql/07_business_readonly_role.sql`（需先手动创建 `biz_ro` 角色）仅提供文本供审阅和手动执行，程序不自动建表或初始化。配置方法与双模式对照清单见 [第 76 课说明](docs/26-business-postgres-tool.md)。
+
+## 第 77 课：ask_knowledge_base MCP Tool
+
+重启同一个 `main_mcp.py`，工具列表增加第 6 个工具 `ask_knowledge_base`。它复用现有 `RAGPipeline.ask()`，明确输出为“答案 + 引用”（区别于未来只返回证据的 `search_docs`），租户、密级（1）与 `doc_type="policy"` 均由 Server 固定提供，不接受客户端越权字段。
+
+回答限制在 500 字内、引用限制在 3 条内、单条摘录限制在 120 字内，并保持正文 `[编号]` 与引用列表严格对应；知识库查询单独使用 60 秒等待上限。资料不足和无可用引用均按受控拒答返回（`isError=false`），不伪造答案或来源。详见 [第 77 课说明](docs/27-mcp-ask-knowledge-base.md)。

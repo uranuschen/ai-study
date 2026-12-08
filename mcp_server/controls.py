@@ -8,8 +8,10 @@ from mcp.types import CallToolResult, TextContent
 
 # 本课工具参数都是短字符串，由 Server 固定上限。
 MAX_ARGUMENT_CHARS = 256
-# 单次工具最多等待 5 秒，不统计实际耗时。
+# 轻量业务工具单次最多等待 5 秒，不统计实际耗时。
 TOOL_TIMEOUT_SECONDS = 5
+# 知识库问答包含检索、精排与 LLM 调用，单独使用 60 秒等待上限。
+RAG_TOOL_TIMEOUT_SECONDS = 60
 # 限制序列化后的 Tool 结果，包含文字和结构化数据两份内容。
 MAX_RESULT_BYTES = 16 * 1024
 # 错误文字只从固定表中选择，不回显异常、SQL 或文件路径。
@@ -17,6 +19,7 @@ ERROR_MESSAGES = {
     "INVALID_ARGUMENT": "工具参数无效，请检查必填项、字符串类型、长度和额外字段。",
     "ORDER_UNAVAILABLE": "订单不存在或不可读取。",
     "BUSINESS_ERROR": "业务查询失败，请检查输入或数据源。",
+    "RAG_ERROR": "知识库查询失败，请检查数据库或模型配置。",
     "FORBIDDEN": "无权执行此查询，请联系管理员。",
     "TOOL_TIMEOUT": "工具调用超时，本次未自动重试。",
     "RESULT_TOO_LARGE": "工具结果超过大小限制，请缩小查询范围。",
@@ -74,12 +77,12 @@ def valid_arguments(arguments: dict, schema: dict) -> bool:
     return True
 
 
-# 业务包装使用异步等待，避免 SDK 同步工具的线程调用屏蔽超时取消。
-async def read_query(query, order_id: str, tenant_id: str) -> dict:
+# 业务与知识库包装共用异步等待，避免 SDK 同步工具的线程调用屏蔽超时取消。
+async def read_query(query, *args) -> dict:
     # 错误仅在边界转换，不改变原来的只读查询函数。
     try:
         # 超时取消后不再等待线程；底层只读函数仍可能继续完成。
-        return await anyio.to_thread.run_sync(query, order_id, tenant_id, abandon_on_cancel=True)
+        return await anyio.to_thread.run_sync(query, *args, abandon_on_cancel=True)
     # 权限拒绝有明确代码，客户端不能自动重试。
     except PermissionError:
         # 不把权限异常中的路径或其他内部信息返回。
