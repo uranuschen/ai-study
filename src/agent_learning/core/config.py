@@ -59,6 +59,10 @@ class Settings:
         business_database_url='',
         # 可选本地业务 JSON 路径，空字符串表示使用默认样例文件。
         business_data_file='',
+        # MCP Server 的 Streamable HTTP 地址，默认指向本机 8001 端口。
+        mcp_server_url='http://127.0.0.1:8001/mcp',
+        # Agent 只读工具调用来源：local（进程内直调）或 mcp（经 MCP Server 调用）。
+        tool_source='local',
     ):
         # 从 .env.db 加载账号密码，打印配置时隐藏连接串。
         self.database_url = database_url
@@ -110,11 +114,17 @@ class Settings:
         self.business_database_url = business_database_url
         # 保存可选的业务 JSON 文件路径。
         self.business_data_file = business_data_file
+        # 去除地址首尾空白，供 MCP Client 连接使用。
+        self.mcp_server_url = str(mcp_server_url).strip()
+        # 统一整理 Agent 工具来源开关，避免空格或大小写误判。
+        self.tool_source = str(tool_source).strip().lower()
         # 初始化后检查参数。
         self.validate()
 
     # 方法功能：打印配置对象时隐藏数据库连接串与模型密钥，避免误泄露凭证。
     def __repr__(self) -> str:
+        # 若 MCP 地址内嵌认证信息则隐藏明文，普通本地地址可直接展示。
+        safe_mcp_url = "'<configured>'" if "@" in self.mcp_server_url else repr(self.mcp_server_url)
         # 只展示是否配置了连接串和密钥，不输出明文内容。
         return (
             "Settings("
@@ -122,6 +132,8 @@ class Settings:
             f"business_data_source={self.business_data_source!r}, "
             f"business_database_url={'<configured>' if self.business_database_url else '<empty>'}, "
             f"business_data_file={self.business_data_file!r}, "
+            f"tool_source={self.tool_source!r}, "
+            f"mcp_server_url={safe_mcp_url}, "
             f"llm_model={self.llm_model!r}, "
             f"llm_api_key={'<configured>' if self.llm_api_key else '<empty>'}"
             ")"
@@ -162,6 +174,12 @@ class Settings:
         if self.business_data_source not in {"json", "postgres"}:
             # 拼写错误或不支持的数据源启动时立即提示。
             raise ValueError("BUSINESS_DATA_SOURCE 只能是 json 或 postgres")
+        # 校验 MCP 服务地址前缀，防止空值或非法协议进入客户端。
+        if not self.mcp_server_url.startswith(("http://", "https://")):
+            raise ValueError("MCP_SERVER_URL 必须以 http:// 或 https:// 开头")
+        # Agent 工具来源只允许 local 或 mcp，非法值在启动阶段立即报错。
+        if self.tool_source not in {"local", "mcp"}:
+            raise ValueError("TOOL_SOURCE 只能是 local 或 mcp")
 
 
 # 方法功能：用 load_dotenv 和 os.getenv 明确读取每一个配置项。
@@ -233,4 +251,8 @@ def load_settings() -> Settings:
         business_database_url=os.getenv("BUSINESS_DATABASE_URL", ""),
         # 可选自定义本地业务 JSON 路径，未配置时使用项目默认样例文件。
         business_data_file=os.getenv("BUSINESS_DATA_FILE", ""),
+        # MCP Server 地址，未配置时默认连接本机 8001 端口的 /mcp。
+        mcp_server_url=os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp"),
+        # Agent 只读工具调用来源，默认 local（进程内直调），设为 mcp 时经由 MCP Server 调用。
+        tool_source=os.getenv("TOOL_SOURCE", "local"),
     )

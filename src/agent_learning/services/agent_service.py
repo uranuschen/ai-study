@@ -11,6 +11,7 @@ from agent_learning.core.models import SearchFilter
 from agent_learning.rag.answering import RAGPipeline
 from agent_learning.workflows import approval_demo, pause_demo
 from agent_learning.workflows.diagnosis_agent import build_graph
+from agent_learning.workflows.mcp_adapter import McpToolAdapter
 from agent_learning.workflows.tool_model import CompatibleToolModel
 
 
@@ -24,6 +25,8 @@ class AgentService:
         filters: SearchFilter,
         data_file: Path = DEFAULT_DATA_FILE,
         business_store=None,
+        tool_source: str = "local",
+        mcp_adapter: McpToolAdapter | None = None,
     ) -> None:
         # 不同会话使用不同编号隔离状态。
         self.sessions: dict[str, dict] = {}
@@ -31,17 +34,34 @@ class AgentService:
         self.sessions_lock = Lock()
         # 保存可信身份，不从问题中提取。
         self.tenant_id = filters.tenant_id
+        # 记录当前 Agent 工具来源模式（local 或 mcp），便于断点核对。
+        self.tool_source = tool_source
         # 未传入业务存储时保持默认本地 JSON 行为。
         self.business_store = business_store if business_store is not None else JsonBusinessStore(data_file)
         # 内存存档重启后丢失，不创建数据库表。
         checkpointer = InMemorySaver()
         # 普通图连续运行，只在需要人工审批时暂停。
         self.normal_graph: CompiledStateGraph = build_graph(
-            model, pipeline, filters, checkpointer, data_file, business_store=self.business_store,
+            model,
+            pipeline,
+            filters,
+            checkpointer,
+            data_file,
+            business_store=self.business_store,
+            tool_source=tool_source,
+            mcp_adapter=mcp_adapter,
         )
         # 暂停图用于演示第 65 课的工具前 Checkpoint。
         self.paused_graph: CompiledStateGraph = build_graph(
-            model, pipeline, filters, checkpointer, data_file, pause_before_tools=True, business_store=self.business_store,
+            model,
+            pipeline,
+            filters,
+            checkpointer,
+            data_file,
+            pause_before_tools=True,
+            business_store=self.business_store,
+            tool_source=tool_source,
+            mcp_adapter=mcp_adapter,
         )
         # 最简图也使用现有存档器，由独立会话编号隔离状态。
         self.pause_demo_graph: CompiledStateGraph = pause_demo.build_graph(checkpointer)
@@ -162,8 +182,8 @@ class AgentService:
         citations = []
         # 这里只读取真正取得的业务结果。
         for item in state.get("tool_results", []):
-            # 普通业务查询没有规则引用。
-            if item["tool_name"] != "ask_knowledge_base":
+            # 同时兼容 local（ask_knowledge_base）与 mcp（mcp_ask_knowledge_base）两种知识库工具名。
+            if item["tool_name"] not in ("ask_knowledge_base", "mcp_ask_knowledge_base"):
                 # 跳过订单、支付和退款记录。
                 continue
             # 工具失败时没有知识库答案。

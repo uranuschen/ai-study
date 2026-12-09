@@ -2,10 +2,12 @@ from pathlib import Path
 from agent_learning.business.tools import create_business_store
 from agent_learning.core.config import Settings, load_settings
 from agent_learning.core.models import SearchFilter
+from agent_learning.mcp_client import McpToolClient
 from agent_learning.services.agent_service import AgentService
 from agent_learning.services.lesson_service import LessonService
 from agent_learning.services.order_service import OrderService
 from agent_learning.services.rag_service import RagService
+from agent_learning.workflows.mcp_adapter import McpToolAdapter
 from agent_learning.workflows.tool_model import CompatibleToolModel
 
 from agent_learning.core.providers import CompatibleChatModel, CrossEncoderReranker, LocalEmbedder
@@ -111,8 +113,21 @@ def build_services(settings: Settings | None = None) -> dict:
     )
     # 创建订单查询与固定流程服务，统一使用当前配置的只读业务数据源。
     orders = OrderService(TENANT_ID, data_file, business_store=business_store)
-    # 创建包含内存会话的综合 Agent 服务，复用同一套只读业务数据源。
-    agent = AgentService(model, pipeline, filters, data_file, business_store=business_store)
+    # TOOL_SOURCE=mcp 时仅构造客户端与适配器对象，不在启动阶段发起网络连接。
+    mcp_adapter = None
+    if settings.tool_source == "mcp":
+        mcp_client = McpToolClient(server_url=settings.mcp_server_url)
+        mcp_adapter = McpToolAdapter(mcp_client)
+    # 创建包含内存会话的综合 Agent 服务，按 TOOL_SOURCE 在 local 与 mcp 模式间切换。
+    agent = AgentService(
+        model,
+        pipeline,
+        filters,
+        data_file,
+        business_store=business_store,
+        tool_source=settings.tool_source,
+        mcp_adapter=mcp_adapter,
+    )
     # 创建独立基础课程演示服务，同步支持业务数据源切换。
     lessons = LessonService(TENANT_ID, data_file, business_store=business_store)
     # 使用普通字典保存应用需要的四个服务。

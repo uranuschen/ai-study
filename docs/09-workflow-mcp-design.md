@@ -1,6 +1,6 @@
 # 工作流、业务数据与 MCP 后续接入设计
 
-FastAPI 入口是 `main_api.py`，调用与断点见 [FastAPI](20-fastapi.md)。已实现截至第 70 课的核心能力；执行追踪、用量费用统计和日志已移除。独立 MCP 入口为 `main_mcp.py`，已提供 hello / greet / get_order / get_payment / get_refund / ask_knowledge_base，调用见 [MCP Server](22-mcp-server.md)、[订单 MCP Tool](23-mcp-get-order.md)、[支付退款 MCP Tools](24-mcp-payment-refund.md)、[知识库 MCP Tool](27-mcp-ask-knowledge-base.md)。第 76 课已增加可切换的只读 PostgreSQL 业务实现（`BUSINESS_DATA_SOURCE=json|postgres`，默认 `json`）及待审阅 SQL 文本，详见 [业务数据库 Tool](26-business-postgres-tool.md)；本文件不授权建表、初始化或数据库操作。
+FastAPI 入口是 `main_api.py`，调用与断点见 [FastAPI](20-fastapi.md)。已实现截至第 70 课的核心能力；执行追踪、用量费用统计和日志已移除。独立 MCP 入口为 `main_mcp.py`，已提供 hello / greet / get_order / get_payment / get_refund / ask_knowledge_base，调用见 [MCP Server](22-mcp-server.md)、[订单 MCP Tool](23-mcp-get-order.md)、[支付退款 MCP Tools](24-mcp-payment-refund.md)、[知识库 MCP Tool](27-mcp-ask-knowledge-base.md)。第 76 课已增加可切换的只读 PostgreSQL 业务实现（`BUSINESS_DATA_SOURCE=json|postgres`，默认 `json`）及待审阅 SQL 文本，详见 [业务数据库 Tool](26-business-postgres-tool.md)；第 78–80 课已完成薄封装 MCP Client（`src/agent_learning/mcp_client.py`）、Agent 显式切换 `TOOL_SOURCE=local|mcp`（`src/agent_learning/workflows/mcp_adapter.py`）与阶段 6 验收收口，详见 [MCP Client](28-mcp-client.md)、[Agent 接入 MCP](29-agent-mcp-tools.md) 与 [阶段 6 验收](30-stage6-mcp-acceptance.md)；本文件不授权建表、初始化或数据库操作。
 
 ## 已确认的边界
 

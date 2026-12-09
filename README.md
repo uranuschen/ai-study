@@ -39,7 +39,15 @@ src/agent_learning/
   core/                             配置、数据对象、模型适配
   rag/                              加载、切分、入库、检索、精排、引用校验
   business/                         JSON 与只读 PostgreSQL 订单、支付、退款 Tool
-  workflows/                        基础图、固定流程和综合诊断图
+  workflows/                        基础图、固定流程、综合诊断图与 MCP 工具适配器
+  mcp_client.py                     基于 mcp==2.3.0 SDK 的薄封装 MCP Client
+mcp_server/
+  server.py                         MCP Server 与 6 个工具注册（含中间件边界）
+  controls.py                       参数校验、错误表、超时与 16 KiB 结果控制
+  stdio_server.py                   极简 stdio 对照服务端入口
+main_mcp.py                         MCP Streamable HTTP 服务入口（8001 端口）
+main_mcp_client.py                  第 78 课 MCP Client 运行与 HTTP / stdio 对照入口
+main_stage6_demo.py                 第 79–80 课阶段 6 验收与三方式对照演示入口
 ```
 
 API 接收请求，Service 调用核心方法，核心流程通过 Repository 或 JSON Tool 获取数据。Service 直接使用普通类，不增加接口类、Impl 或 ORM。表结构仍以 `sql/` 中现有文件为准。
@@ -142,3 +150,51 @@ PostgreSQL 查询位于 `src/agent_learning/business/postgres_store.py`，使用
 重启同一个 `main_mcp.py`，工具列表增加第 6 个工具 `ask_knowledge_base`。它复用现有 `RAGPipeline.ask()`，明确输出为“答案 + 引用”（区别于未来只返回证据的 `search_docs`），租户、密级（1）与 `doc_type="policy"` 均由 Server 固定提供，不接受客户端越权字段。
 
 回答限制在 500 字内、引用限制在 3 条内、单条摘录限制在 120 字内，并保持正文 `[编号]` 与引用列表严格对应；知识库查询单独使用 60 秒等待上限。资料不足和无可用引用均按受控拒答返回（`isError=false`），不伪造答案或来源。详见 [第 77 课说明](docs/27-mcp-ask-knowledge-base.md)。
+
+## 第 78 课：MCP Client 与 HTTP / stdio 对照
+
+新增薄封装客户端 `src/agent_learning/mcp_client.py`（`McpToolClient`）、独立 stdio 对照服务端 `mcp_server/stdio_server.py` 与根目录运行入口 `main_mcp_client.py`，并在 `config.py` 中新增 `MCP_SERVER_URL`（默认 `http://127.0.0.1:8001/mcp`）。
+
+先启动 `main_mcp.py`，再运行 `.venv/bin/python -B main_mcp_client.py`（或选择 VS Code 调试项“运行 MCP Client（第78课）”），即可通过 `mcp==2.3.0` 官方 SDK 完成连接、发现工具、调用 `get_order` / `get_payment` / `get_refund` / `ask_knowledge_base`、解析协议错误与 `isError`，并自动释放资源。客户端仅对连接失败或传输断连做最多 1 次重连，对 HTTP 401/403、协议错误、业务失败、权限拒绝与超时一律 0 重试；同时支持通过 `MCP_CLIENT_DEMO_MODE=http|stdio|memory|compare` 对照 Streamable HTTP 与 stdio 以及主协议 `2026-07-28`（`server/discover`）与旧协议 `2025-11-25`（`initialize`）。详见 [第 78 课说明](docs/28-mcp-client.md)。
+
+## 第 79–80 课：Agent 接入 MCP 与阶段 6 总验收
+
+### 运行参数总览
+
+| 项目 | 约定值 |
+|---|---|
+| MCP SDK 版本 | `mcp==2.3.0`（固定在 `pyproject.toml`） |
+| 支持协议版本 | 主协议 `2026-07-28`（`server/discover` + 请求 `_meta`）；兼容协议 `2025-11-25`（`initialize` 会话） |
+| 传输方式（Transport） | 主线 `Streamable HTTP`（`main_mcp.py`）；对照 `stdio`（`mcp_server/stdio_server.py`） |
+| 端口与地址 | FastAPI：`http://127.0.0.1:8000`（Swagger `/docs`）；MCP Server：`http://127.0.0.1:8001/mcp` |
+| 核心配置开关 | `BUSINESS_DATA_SOURCE=json\|postgres`（默认 `json`）；`TOOL_SOURCE=local\|mcp`（默认 `local`）；`MCP_SERVER_URL`（默认 `http://127.0.0.1:8001/mcp`） |
+
+### 启动与调用示例
+
+1. **同时启动 MCP Server 与 MCP 模式下的 FastAPI Agent**：
+   ```bash
+   # 终端 1：启动 MCP Server（8001 端口）
+   .venv/bin/python -B main_mcp.py
+
+   # 终端 2：以 MCP 工具模式启动 FastAPI（8000 端口；默认不传则为 local 模式）
+   TOOL_SOURCE=mcp .venv/bin/python -B main_api.py
+   ```
+2. **使用 Postman 调用 MCP 模式 Agent**（与 `local` 模式接口完全一致）：
+   - 创建会话：`POST http://127.0.0.1:8000/api/agent/sessions`，Body `{}`
+   - 发送诊断问题：`POST http://127.0.0.1:8000/api/agent/sessions/{session_id}/messages`，Body `{"question": "检查 A1002 的订单、支付、退款并说明退款规则"}`
+   - 取消待支付订单：`{"question": "帮我取消待支付订单 A1001"}`（`cancel_order` 留在进程内，返回 `waiting_approval` 后调 `POST .../approvals` 批准或拒绝）
+   - 停止 `main_mcp.py` 后再次提问，Agent 如实返回 `status="failed"` 与 `CONNECTION_FAILED` 提示，**绝不隐式切换为本地工具**。
+3. **直接运行阶段 6 一键验收演示**（无需外网或数据库，对照直接函数 / FastAPI / MCP、新旧协议、`local` vs `mcp` 与停服保护）：
+   ```bash
+   .venv/bin/python -B main_stage6_demo.py
+   ```
+4. **独立运行 MCP Client 对照 HTTP 与 stdio**：
+   ```bash
+   # 连接已启动的 HTTP MCP Server
+   .venv/bin/python -B main_mcp_client.py
+
+   # 自动拉起 stdio 子进程对照（无需先起 main_mcp.py）
+   MCP_CLIENT_DEMO_MODE=stdio MCP_DEMO_INCLUDE_RAG=false .venv/bin/python -B main_mcp_client.py
+   ```
+
+详细机制、工具清单、职责分工与验收记录见 [第 79 课：Agent 接入 MCP](docs/29-agent-mcp-tools.md) 与 [第 80 课：阶段 6 验收](docs/30-stage6-mcp-acceptance.md)。

@@ -10,6 +10,7 @@ from agent_learning.core.models import SearchFilter
 from agent_learning.rag.answering import RAGPipeline
 from agent_learning.workflows.agent_loop import validate_model_message
 from agent_learning.workflows.human_approval_agent import APPROVAL_PROMPT, TOOL_SCHEMAS, simulate_cancel_order, validate_approval
+from agent_learning.workflows.mcp_adapter import MCP_SYSTEM_PROMPT, McpToolAdapter, wrap_untrusted_tool_content
 from agent_learning.workflows.memory_agent import context_size, prepare_memory_node, trim_messages
 from agent_learning.workflows.rag_agent import AgentState
 from agent_learning.workflows.recovery_agent import is_temporary_error
@@ -36,6 +37,8 @@ class DiagnosisState(AgentState):
     approval_request: dict
     # 保存人工提交的决定。
     approval_decision: dict
+    # TOOL_SOURCE=mcp 模式下记录清晰安全的 MCP 失败说明，不回显内部堆栈。
+    mcp_error_message: str
 
 
 # 复制当前节点会修改的列表，避免改写之前的 Checkpoint。
@@ -51,18 +54,21 @@ def copy_state(state: DiagnosisState) -> dict:
 
 
 # 完成队首 Tool，保存业务结果并配齐模型协议消息。
-def complete_call(current: dict, result: dict) -> None:
+def complete_call(current: dict, result: dict, untrusted_external: bool = False) -> None:
     # 每次只处理一个工具，执行后即可保存进度。
     call = current["pending_tool_calls"][0]
+    # MCP 返回内容按不可信外部数据包裹后再交给模型，但 state 中保留标准业务结构。
+    tool_name = call["function"]["name"]
+    content = wrap_untrusted_tool_content(tool_name, result) if untrusted_external else json.dumps(result, ensure_ascii=False)
     # 工具结果使用原始调用 ID 回传给模型。
     current["messages"].append({
         "role": "tool",
         "tool_call_id": call["id"],
-        "content": json.dumps(result, ensure_ascii=False),
+        "content": content,
     })
     # 业务结果保留在 State 中，供回答和引用使用。
     current["tool_results"].append({
-        "tool_name": call["function"]["name"],
+        "tool_name": tool_name,
         "result": result,
     })
     # 已处理的请求从队列移除，恢复时不再执行。
@@ -164,7 +170,21 @@ def build_graph(
     max_context_chars: int = 12000,
     pause_before_tools: bool = False,
     business_store=None,
+    tool_source: str = "local",
+    mcp_adapter: McpToolAdapter | None = None,
 ) -> CompiledStateGraph:
+    # 校验工具调用模式；mcp 模式必须显式提供适配器，绝不静默降级为本地工具。
+    active_tool_source = str(tool_source).strip().lower()
+    if active_tool_source not in ("local", "mcp"):
+        raise ValueError("TOOL_SOURCE 只能是 local 或 mcp。")
+    if active_tool_source == "mcp":
+        if mcp_adapter is None:
+            raise ValueError("TOOL_SOURCE=mcp 时必须提供 McpToolAdapter，不允许回退本地工具。")
+        # 进程内保留 cancel_order 定义，确保敏感操作不进入 MCP Server。
+        if not mcp_adapter.local_sensitive_schemas:
+            mcp_adapter.local_sensitive_schemas = [
+                item for item in TOOL_SCHEMAS if item["function"]["name"] == "cancel_order"
+            ]
     # RAG 只能查询规则资料，不能用订单快照代替业务事实。
     if filters.doc_type not in ("policy", "process", "faq"):
         # 参数由可信服务端配置。
@@ -196,23 +216,49 @@ def build_graph(
         current["approval_request"] = {}
         # 新问题还没有人工决定。
         current["approval_decision"] = {}
+        # 每轮清空上一次 MCP 错误文案。
+        current["mcp_error_message"] = ""
         # 输入有效时补充综合诊断和审批规则。
         if not current["stop_reason"]:
             # 原始资料不改变这些程序规则。
             current["messages"][0]["content"] += APPROVAL_PROMPT + DIAGNOSIS_PROMPT
+            # MCP 模式追加工具名说明与不可信外部数据防注入边界。
+            if active_tool_source == "mcp":
+                current["messages"][0]["content"] += MCP_SYSTEM_PROMPT
         # 返回需要写回的状态。
         return current
+
+    # 审批节点查询订单时遵循当前 TOOL_SOURCE，mcp 模式下绝不隐式读本地数据源。
+    def read_order_for_approval(order_id: str, tenant_id: str) -> dict:
+        if active_tool_source == "mcp":
+            return mcp_adapter.read_order(order_id, tenant_id)
+        local_result = get_order(order_id, tenant_id, data_file, store=business_store)
+        return {
+            "result": local_result,
+            "stop_reason": "" if local_result["success"] else "business_error",
+            "mcp_error_message": "",
+        }
 
     # 模型节点只负责选择工具或生成回答。
     def run_model(state: DiagnosisState) -> dict:
         # 本节点使用自己的列表副本。
         current = copy_state(state)
+        # 根据当前模式获取发给模型的工具定义；MCP 发现失败时受控结束，绝不降级本地。
+        if active_tool_source == "mcp":
+            discovered = mcp_adapter.get_tool_schemas()
+            if not discovered["success"]:
+                current["mcp_error_message"] = discovered["error"]
+                current["stop_reason"] = "mcp_error"
+                return current
+            active_tool_schemas = discovered["tools"]
+        else:
+            active_tool_schemas = TOOL_SCHEMAS
         # 按完整轮次裁剪历史，不能拆开工具请求和结果。
         current["messages"] = trim_messages(
-            current["messages"], max_history_turns, max_context_chars, TOOL_SCHEMAS,
+            current["messages"], max_history_turns, max_context_chars, active_tool_schemas,
         )
         # 当前轮本身过长就受控结束。
-        if context_size(current["messages"], TOOL_SCHEMAS) > max_context_chars:
+        if context_size(current["messages"], active_tool_schemas) > max_context_chars:
             # 不额外请求模型生成摘要。
             current["stop_reason"] = "context_budget"
             # 交给收尾节点说明原因。
@@ -229,8 +275,8 @@ def build_graph(
             current["remaining_steps"] -= 1
             # 这里只捕获模型请求和响应校验的异常。
             try:
-                # 使用普通消息和固定工具说明调用模型。
-                message = model.chat_with_tools(current["messages"], TOOL_SCHEMAS)
+                # 使用普通消息和当前模式的工具说明调用模型。
+                message = model.chat_with_tools(current["messages"], active_tool_schemas)
                 # 坏协议不能执行业务工具。
                 validate_model_message(message)
             # 不记录异常原文。
@@ -272,6 +318,18 @@ def build_graph(
         current = copy_state(state)
         # 取出队首工具。
         call = current["pending_tool_calls"][0]
+        # MCP 模式交由适配器调用（内部已控制仅断连重连 1 次、其余 0 重试，且绝不降级本地）。
+        if active_tool_source == "mcp":
+            if current["remaining_tools"] <= 0:
+                current["stop_reason"] = "tool_limit"
+                return current
+            current["remaining_tools"] -= 1
+            outcome = mcp_adapter.dispatch_tool(call)
+            complete_call(current, outcome["result"], untrusted_external=True)
+            if outcome["stop_reason"]:
+                current["stop_reason"] = outcome["stop_reason"]
+                current["mcp_error_message"] = outcome["mcp_error_message"]
+            return current
         # 只对临时系统错误做有限重试。
         for attempt in range(max_retries + 1):
             # 实际分发前检查工具上限。
@@ -327,14 +385,16 @@ def build_graph(
             current["stop_reason"] = "business_error"
             # 不执行模拟取消。
             return current
-        # 只读验证目标订单。
-        result = get_order(order_id, current["tenant_id"], data_file, store=business_store)
-        # 不可读订单不支持取消。
-        if not result["success"]:
+        # 只读验证目标订单（MCP 模式下经由 MCP 验证，不隐式读本地）。
+        order_check = read_order_for_approval(order_id, current["tenant_id"])
+        result = order_check["result"]
+        # 不可读订单或 MCP 失败时不支持取消。
+        if order_check["stop_reason"] or not result["success"]:
             # 保存查询失败的业务结果。
-            complete_call(current, result)
-            # 由收尾节点给出说明。
-            current["stop_reason"] = "business_error"
+            complete_call(current, result, untrusted_external=(active_tool_source == "mcp"))
+            # 由收尾节点给出明确说明。
+            current["stop_reason"] = order_check["stop_reason"] or "business_error"
+            current["mcp_error_message"] = order_check["mcp_error_message"]
             # 不让人批准无效目标。
             return current
         # 使用经过业务函数整理的订单信息。
@@ -419,12 +479,14 @@ def build_graph(
             current["stop_reason"] = "approval_invalid"
             # 保留业务边界。
             return current
-        # 人工等待期间状态可能变化，执行前重新查询。
-        result = get_order(current["approval_request"]["order_id"], current["tenant_id"], data_file, store=business_store)
-        # 不可读或不再待支付时停止。
-        if not result["success"] or result["data"]["status"] != "待支付":
-            # 不将旧批准用于新的业务状态。
-            current["stop_reason"] = "business_error"
+        # 人工等待期间状态可能变化，执行前按当前模式重新查询。
+        order_check = read_order_for_approval(current["approval_request"]["order_id"], current["tenant_id"])
+        result = order_check["result"]
+        # 不可读、MCP 失败或不再待支付时停止。
+        if order_check["stop_reason"] or not result["success"] or result["data"]["status"] != "待支付":
+            # 不将旧批准用于新的业务状态，也不在 MCP 失败时偷偷切本地。
+            current["stop_reason"] = order_check["stop_reason"] or "business_error"
+            current["mcp_error_message"] = order_check["mcp_error_message"]
             # 当前操作不执行。
             return current
         # 真正进入模拟函数才消耗一次工具机会。
@@ -473,6 +535,7 @@ def build_graph(
             "approval_invalid": "审批参数无效，未执行模拟取消。",
             "approval_rejected": "已拒绝模拟取消，原始业务数据未修改。",
             "action_error": "模拟执行结果未确认，本轮停止，不自动重试。",
+            "mcp_error": current.get("mcp_error_message") or "MCP 工具调用失败，本轮结束（未切换本地工具）。",
         }
         # 失败或拒绝不再额外请求模型解释。
         if current["stop_reason"] != "final_answer":
